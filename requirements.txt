@@ -1,4 +1,6 @@
+flask
 anthropic
-Flask
+requests
+edge-tts
+groq
 gunicorn
-twilio
