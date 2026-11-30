@@ -2,28 +2,23 @@ import asyncio
 import hmac
 import logging
 import os
-import re
 import tempfile
 from functools import wraps
-from urllib.parse import quote
 
 import edge_tts
 import requests
 from anthropic import Anthropic
-from flask import Flask, abort, redirect, request
+from flask import Flask, abort, request
 from groq import Groq
 
-# Create the Flask app before defining any routes.
 app = Flask(__name__)
 logging.basicConfig(level=logging.INFO)
 
-# In-memory store mapping Telegram chat_id -> selected job role
-# (For production multi-worker setups, store this in Redis or a database)
+# Maps telegram chat_id -> latest role chosen on the web UI
 USER_ROLES = {}
 
 
 def required_env(name):
-    """Read a required environment variable or report a clear error."""
     value = os.environ.get(name, "").strip()
     if not value:
         app.logger.error("Required environment variable %s is missing.", name)
@@ -32,36 +27,29 @@ def required_env(name):
 
 
 def telegram_webhook_only(function):
-    """Reject webhook requests that did not come from Telegram."""
     @wraps(function)
     def wrapper(*args, **kwargs):
         expected_secret = required_env("TELEGRAM_WEBHOOK_SECRET")
         received_secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
-
         if not hmac.compare_digest(received_secret, expected_secret):
             abort(403)
-
         return function(*args, **kwargs)
 
     return wrapper
 
 
 def ask_claude(system_prompt, user_message, max_tokens=150):
-    """Ask Claude for a short piece of interview coaching."""
     client = Anthropic(api_key=required_env("ANTHROPIC_API_KEY"))
-
     result = client.messages.create(
         model="claude-sonnet-4-6",
         max_tokens=max_tokens,
         system=system_prompt,
         messages=[{"role": "user", "content": user_message}],
     )
-
     return result.content[0].text.strip()
 
 
 def text_to_speech_file(text):
-    """Convert text to an MP3 audio file using free Microsoft Edge neural TTS."""
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
     tmp.close()
 
@@ -74,9 +62,7 @@ def text_to_speech_file(text):
 
 
 def transcribe_voice_note(file_path):
-    """Transcribe a Telegram .ogg voice note using Groq Whisper."""
     client = Groq(api_key=required_env("GROQ_API_KEY"))
-
     with open(file_path, "rb") as audio_file:
         transcription = client.audio.transcriptions.create(
             file=(os.path.basename(file_path), audio_file.read()),
@@ -91,41 +77,48 @@ def tg_api_url(method):
     return f"https://api.telegram.org/bot{token}/{method}"
 
 
+def resolve_target_chat_id(raw_target):
+    """Use form input if provided, otherwise fall back to TELEGRAM_CHAT_ID."""
+    cleaned = (raw_target or "").strip()
+    if cleaned:
+        return cleaned
+    return required_env("TELEGRAM_CHAT_ID")
+
+
 def send_telegram_text(chat_id, text):
-    requests.post(
+    res = requests.post(
         tg_api_url("sendMessage"),
         json={"chat_id": chat_id, "text": text},
         timeout=15,
     )
+    res.raise_for_status()
 
 
 def send_telegram_voice(chat_id, text, caption=None):
-    """Generate spoken audio from text and send it as a Telegram voice message."""
     audio_path = text_to_speech_file(text)
     try:
         with open(audio_path, "rb") as audio:
             data = {"chat_id": chat_id}
             if caption:
                 data["caption"] = caption[:1024]
-            requests.post(
+            res = requests.post(
                 tg_api_url("sendVoice"),
                 data=data,
                 files={"voice": ("coach.mp3", audio, "audio/mpeg")},
                 timeout=30,
             )
+            res.raise_for_status()
     finally:
         if os.path.exists(audio_path):
             os.remove(audio_path)
 
 
 def download_telegram_file(file_id):
-    """Download a voice file from Telegram's servers to a temp .ogg file."""
     token = required_env("TELEGRAM_BOT_TOKEN")
     res = requests.get(
         tg_api_url("getFile"), params={"file_id": file_id}, timeout=15
     ).json()
     file_path = res["result"]["file_path"]
-
     file_url = f"https://api.telegram.org/file/bot{token}/{file_path}"
     audio_data = requests.get(file_url, timeout=30).content
 
@@ -135,8 +128,7 @@ def download_telegram_file(file_id):
     return tmp.name
 
 
-def ask_interview_question(chat_id, role):
-    """Generate an interview question and send it as a voice message."""
+def dispatch_question_to_telegram(chat_id, role):
     try:
         question = ask_claude(
             "You are a friendly interview coach. Write exactly one short "
@@ -148,17 +140,17 @@ def ask_interview_question(chat_id, role):
         app.logger.exception("Claude could not create an interview question.")
         question = f"Tell me why you are interested in working as a {role}."
 
-    spoken_intro = (
-        f"Hello! This is your AI interview practice coach for the {role} role. "
+    spoken = (
+        f"Hello! Your interview practice session for {role} is starting now. "
         f"Here is your question: {question} "
-        "Hold the microphone button in Telegram to record your answer."
+        "Please reply with a voice note in Telegram."
     )
-
-    send_telegram_voice(
-        chat_id,
-        spoken_intro,
-        caption=f"🎯 Role: {role}\n\n❓ {question}\n\n🎙️ Hold the mic button to reply with a voice note.",
+    caption = (
+        f"🎯 Role: {role}\n\n"
+        f"❓ {question}\n\n"
+        f"🎙️ Hold the mic button and send a voice note to answer."
     )
+    send_telegram_voice(chat_id, spoken, caption=caption)
 
 
 @app.get("/")
@@ -373,7 +365,7 @@ def home():
                     </div>
                     <div class="step">
                         <span class="step-number">2</span>
-                        <span>Reply with a Telegram voice note out loud.</span>
+                        <span>Answer one question out loud.</span>
                     </div>
                     <div class="step">
                         <span class="step-number">3</span>
@@ -383,9 +375,9 @@ def home():
             </section>
 
             <section class="card">
-                <h2>Start a practice session</h2>
+                <h2>Start a practice call</h2>
                 <p class="card-copy">
-                    Opens your AI Interview Coach directly in Telegram.
+                    Clicking Call me sends your interview question directly to Telegram.
                 </p>
 
                 <form method="post" action="/start">
@@ -404,16 +396,25 @@ def home():
                         id="role"
                         name="role"
                         type="text"
-                        maxlength="60"
+                        maxlength="80"
                         placeholder="For example, Product Manager"
                         required
                     >
 
-                    <button type="submit">Open in Telegram</button>
+                    <label for="chat_id">Telegram Chat ID (optional)</label>
+                    <input
+                        id="chat_id"
+                        name="chat_id"
+                        type="text"
+                        maxlength="40"
+                        placeholder="Leave blank to use default TELEGRAM_CHAT_ID"
+                    >
+
+                    <button type="submit">Call me</button>
                 </form>
 
                 <p class="privacy-note">
-                    Free voice-note coaching powered by Telegram &amp; Claude.
+                    The recipient must have started your Telegram bot first so Telegram allows delivery.
                 </p>
             </section>
         </main>
@@ -423,7 +424,7 @@ def home():
 
 
 @app.post("/start")
-def start_session():
+def start_from_ui():
     expected_password = os.environ.get("APP_PASSWORD", "")
     entered_password = request.form.get("password", "")
 
@@ -432,15 +433,24 @@ def start_session():
     ):
         abort(403)
 
-    role = request.form.get("role", "").strip()[:60]
+    role = request.form.get("role", "").strip()[:80]
     if not role:
         return "Please enter a job role.", 400
 
-    # Telegram deep-link start parameter only allows [A-Za-z0-9_-] up to 64 chars
-    safe_role_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", role).strip("_")[:60]
-    bot_username = required_env("TELEGRAM_BOT_USERNAME").lstrip("@")
+    target_chat_id = resolve_target_chat_id(request.form.get("chat_id", ""))
+    USER_ROLES[str(target_chat_id)] = role
 
-    return redirect(f"https://t.me/{bot_username}?start={quote(safe_role_slug)}")
+    try:
+        dispatch_question_to_telegram(target_chat_id, role)
+    except Exception:
+        app.logger.exception("Could not send interview question via Telegram.")
+        return (
+            "Could not reach Telegram. Make sure the recipient has started the bot "
+            "and TELEGRAM_CHAT_ID is valid.",
+            502,
+        )
+
+    return f"Session triggered on Telegram for role: {role}. Check Telegram to answer via voice note."
 
 
 @app.post("/telegram/webhook")
@@ -448,30 +458,24 @@ def start_session():
 def telegram_webhook():
     update = request.get_json(silent=True) or {}
     message = update.get("message")
-
     if not message:
         return "ok", 200
 
-    chat_id = message["chat"]["id"]
+    chat_id = str(message["chat"]["id"])
     text = (message.get("text") or "").strip()
     voice = message.get("voice")
 
-    # 1. Handle /start <role_slug> (from web button) or /practice <Role Name>
-    if text.startswith("/start") or text.startswith("/practice"):
-        parts = text.split(maxsplit=1)
-        if len(parts) > 1 and parts[1].strip():
-            role = parts[1].replace("_", " ").strip()[:80]
-            USER_ROLES[chat_id] = role
-            ask_interview_question(chat_id, role)
-        else:
-            send_telegram_text(
-                chat_id,
-                "Welcome to PracticeLab! Send /practice followed by your target role.\n"
-                "Example: /practice Product Manager",
-            )
+    # Save chat_id when someone sends /start so you know their Telegram chat ID
+    if text == "/start":
+        role = USER_ROLES.get(chat_id, "Product Manager")
+        USER_ROLES[chat_id] = role
+        send_telegram_text(
+            chat_id,
+            f"Connected! Your Telegram Chat ID is {chat_id}. "
+            "Submit the web form and click 'Call me' to receive your question.",
+        )
         return "ok", 200
 
-    # 2. Handle spoken voice note answer
     if voice:
         role = USER_ROLES.get(chat_id, "Product Manager")
         ogg_path = None
@@ -507,20 +511,17 @@ def telegram_webhook():
             app.logger.exception("Claude could not create feedback.")
             feedback = "I could not create feedback just now. Please try again later."
 
-        full_spoken_reply = f"Here is your feedback. {feedback}"
-        caption = (
-            f"🗣️ You said: \"{transcript}\"\n\n"
-            f"💡 Feedback: {feedback}\n\n"
-            f"Send /practice {role} for another question!"
+        send_telegram_voice(
+            chat_id,
+            f"Here is your feedback. {feedback}",
+            caption=f"🗣️ You said: \"{transcript}\"\n\n💡 Feedback: {feedback}",
         )
-        send_telegram_voice(chat_id, full_spoken_reply, caption=caption)
         return "ok", 200
 
-    # 3. Fallback for plain text messages
     send_telegram_text(
         chat_id,
-        "Send /practice <Role> (e.g., /practice AI Product Manager) to get a question, "
-        "then reply with a voice note!",
+        "Please reply with a voice note to answer your current question, "
+        "or click 'Call me' on the web page to start a new one.",
     )
     return "ok", 200
 
