@@ -1,4 +1,5 @@
 import hmac
+import logging
 import os
 from functools import wraps
 from urllib.parse import urlencode
@@ -7,9 +8,69 @@ from anthropic import Anthropic
 from flask import Flask, Response, abort, request
 from twilio.request_validator import RequestValidator
 from twilio.rest import Client
-from twilio.twiml.voice_response import VoiceResponse, Gather
+from twilio.twiml.voice_response import VoiceResponse
 
-## UI CODE
+
+# Create the Flask app before defining any routes.
+app = Flask(__name__)
+logging.basicConfig(level=logging.INFO)
+
+
+def required_env(name):
+    """Read a required environment variable or report a clear error."""
+    value = os.environ.get(name, "").strip()
+    if not value:
+        app.logger.error("Required environment variable %s is missing.", name)
+        abort(500, description=f"Server configuration is missing: {name}")
+    return value
+
+
+def public_url(path):
+    """Build a public URL that Twilio can reach."""
+    base = required_env("PUBLIC_BASE_URL").rstrip("/")
+    return base + path
+
+
+def twilio_webhook_only(function):
+    """Reject webhook requests that did not come from Twilio."""
+    @wraps(function)
+    def wrapper(*args, **kwargs):
+        auth_token = required_env("TWILIO_AUTH_TOKEN")
+        base = required_env("PUBLIC_BASE_URL").rstrip("/")
+
+        path_and_query = request.full_path
+        if path_and_query.endswith("?"):
+            path_and_query = path_and_query[:-1]
+
+        validator = RequestValidator(auth_token)
+        is_valid = validator.validate(
+            base + path_and_query,
+            request.form,
+            request.headers.get("X-Twilio-Signature", ""),
+        )
+
+        if not is_valid:
+            abort(403)
+
+        return function(*args, **kwargs)
+
+    return wrapper
+
+
+def ask_claude(system_prompt, user_message, max_tokens=150):
+    """Ask Claude for a short piece of interview coaching."""
+    client = Anthropic(api_key=required_env("ANTHROPIC_API_KEY"))
+
+    result = client.messages.create(
+        model="claude-sonnet-4-6",
+        max_tokens=max_tokens,
+        system=system_prompt,
+        messages=[{"role": "user", "content": user_message}],
+    )
+
+    return result.content[0].text.strip()
+
+
 @app.get("/")
 def home():
     return """
@@ -20,9 +81,7 @@ def home():
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <title>Interview Practice Coach</title>
         <style>
-            * {
-                box-sizing: border-box;
-            }
+            * { box-sizing: border-box; }
 
             body {
                 margin: 0;
@@ -128,7 +187,7 @@ def home():
                 padding: 32px;
                 border: 1px solid #e5eaf2;
                 border-radius: 22px;
-                background: #ffffff;
+                background: #fff;
                 box-shadow: 0 24px 70px #1e293b12;
             }
 
@@ -163,11 +222,6 @@ def home():
                 background: #fff;
                 color: #172033;
                 font: inherit;
-                transition: border-color 150ms, box-shadow 150ms;
-            }
-
-            input::placeholder {
-                color: #9aa4b2;
             }
 
             input:focus {
@@ -186,13 +240,6 @@ def home():
                 font: inherit;
                 font-weight: 700;
                 cursor: pointer;
-                box-shadow: 0 8px 18px #4f46e533;
-                transition: transform 150ms, box-shadow 150ms;
-            }
-
-            button:hover {
-                transform: translateY(-1px);
-                box-shadow: 0 11px 22px #4f46e540;
             }
 
             .privacy-note {
@@ -210,9 +257,7 @@ def home():
                     padding-top: 22px;
                 }
 
-                .card {
-                    padding: 25px;
-                }
+                .card { padding: 25px; }
             }
         </style>
     </head>
@@ -278,80 +323,13 @@ def home():
                 </form>
 
                 <p class="privacy-note">
-                    Use your own verified test number. This prototype is for practice calls.
+                    Use your own verified test number. This prototype is for
+                    practice calls.
                 </p>
             </section>
         </main>
     </body>
     </html>
-    """
-
-
-## MAIN LOGIC
-app = Flask(__name__)
-
-
-def public_url(path):
-    """Build a public URL that Twilio can reach."""
-    base = os.environ["PUBLIC_BASE_URL"].rstrip("/")
-    return base + path
-
-
-def twilio_webhook_only(function):
-    """Reject webhook requests that did not come from Twilio."""
-    @wraps(function)
-    def wrapper(*args, **kwargs):
-        auth_token = os.environ.get("TWILIO_AUTH_TOKEN")
-        if not auth_token:
-            abort(500, "TWILIO_AUTH_TOKEN is not configured.")
-
-        base = os.environ["PUBLIC_BASE_URL"].rstrip("/")
-        path_and_query = request.full_path
-        if path_and_query.endswith("?"):
-            path_and_query = path_and_query[:-1]
-
-        validator = RequestValidator(auth_token)
-        valid = validator.validate(
-            base + path_and_query,
-            request.form,
-            request.headers.get("X-Twilio-Signature", ""),
-        )
-
-        if not valid:
-            abort(403)
-
-        return function(*args, **kwargs)
-
-    return wrapper
-
-
-def ask_claude(system_prompt, user_message, max_tokens=150):
-    client = Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
-    result = client.messages.create(
-        model="claude-sonnet-4-6",
-        max_tokens=max_tokens,
-        system=system_prompt,
-        messages=[{"role": "user", "content": user_message}],
-    )
-    return result.content[0].text.strip()
-
-
-@app.get("/")
-def home():
-    return """
-    <h1>Interview Practice Call Coach</h1>
-    <p>Enter a job role. The app will call the test phone configured by its owner.</p>
-    <form method="post" action="/start">
-        <label>App password:
-            <input name="password" type="password" required>
-        </label>
-        <br><br>
-        <label>Job role:
-            <input name="role" placeholder="Product Manager" maxlength="80" required>
-        </label>
-        <br><br>
-        <button type="submit">Call me</button>
-    </form>
     """
 
 
@@ -372,16 +350,20 @@ def start_call():
     callback_url = public_url("/voice") + "?" + urlencode({"role": role})
 
     twilio = Client(
-        os.environ["TWILIO_ACCOUNT_SID"],
-        os.environ["TWILIO_AUTH_TOKEN"],
+        required_env("TWILIO_ACCOUNT_SID"),
+        required_env("TWILIO_AUTH_TOKEN"),
     )
 
-    call = twilio.calls.create(
-        to=os.environ["TEST_PHONE_NUMBER"],
-        from_=os.environ["TWILIO_FROM_NUMBER"],
-        url=callback_url,
-        method="POST",
-    )
+    try:
+        call = twilio.calls.create(
+            to=required_env("TEST_PHONE_NUMBER"),
+            from_=required_env("TWILIO_FROM_NUMBER"),
+            url=callback_url,
+            method="POST",
+        )
+    except Exception:
+        app.logger.exception("Twilio could not start the call.")
+        return "Could not start the call. Check the Render logs and Twilio settings.", 502
 
     return f"Call started. Call ID: {call.sid}"
 
@@ -400,6 +382,7 @@ def voice():
             max_tokens=100,
         )
     except Exception:
+        app.logger.exception("Claude could not create an interview question.")
         question = f"Tell me why you are interested in working as a {role}."
 
     response.say(
@@ -415,7 +398,9 @@ def voice():
         speech_timeout="auto",
     )
     gather.say(question)
+
     response.say("I did not hear an answer. Goodbye.")
+    response.hangup()
 
     return Response(str(response), mimetype="text/xml")
 
@@ -442,6 +427,7 @@ def answer():
             max_tokens=150,
         )
     except Exception:
+        app.logger.exception("Claude could not create feedback.")
         feedback = "I could not create feedback just now. Please try again later."
 
     response.say("Here is your feedback.")
@@ -454,4 +440,4 @@ def answer():
 
 @app.get("/health")
 def health():
-    return "App is running."
+    return "App is running.", 200
