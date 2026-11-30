@@ -1,19 +1,25 @@
+import asyncio
 import hmac
 import logging
 import os
+import re
+import tempfile
 from functools import wraps
-from urllib.parse import urlencode
+from urllib.parse import quote
 
+import edge_tts
+import requests
 from anthropic import Anthropic
-from flask import Flask, Response, abort, request
-from twilio.request_validator import RequestValidator
-from twilio.rest import Client
-from twilio.twiml.voice_response import VoiceResponse
-
+from flask import Flask, abort, redirect, request
+from groq import Groq
 
 # Create the Flask app before defining any routes.
 app = Flask(__name__)
 logging.basicConfig(level=logging.INFO)
+
+# In-memory store mapping Telegram chat_id -> selected job role
+# (For production multi-worker setups, store this in Redis or a database)
+USER_ROLES = {}
 
 
 def required_env(name):
@@ -25,31 +31,14 @@ def required_env(name):
     return value
 
 
-def public_url(path):
-    """Build a public URL that Twilio can reach."""
-    base = required_env("PUBLIC_BASE_URL").rstrip("/")
-    return base + path
-
-
-def twilio_webhook_only(function):
-    """Reject webhook requests that did not come from Twilio."""
+def telegram_webhook_only(function):
+    """Reject webhook requests that did not come from Telegram."""
     @wraps(function)
     def wrapper(*args, **kwargs):
-        auth_token = required_env("TWILIO_AUTH_TOKEN")
-        base = required_env("PUBLIC_BASE_URL").rstrip("/")
+        expected_secret = required_env("TELEGRAM_WEBHOOK_SECRET")
+        received_secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
 
-        path_and_query = request.full_path
-        if path_and_query.endswith("?"):
-            path_and_query = path_and_query[:-1]
-
-        validator = RequestValidator(auth_token)
-        is_valid = validator.validate(
-            base + path_and_query,
-            request.form,
-            request.headers.get("X-Twilio-Signature", ""),
-        )
-
-        if not is_valid:
+        if not hmac.compare_digest(received_secret, expected_secret):
             abort(403)
 
         return function(*args, **kwargs)
@@ -69,6 +58,107 @@ def ask_claude(system_prompt, user_message, max_tokens=150):
     )
 
     return result.content[0].text.strip()
+
+
+def text_to_speech_file(text):
+    """Convert text to an MP3 audio file using free Microsoft Edge neural TTS."""
+    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
+    tmp.close()
+
+    async def _generate():
+        communicate = edge_tts.Communicate(text=text, voice="en-US-AriaNeural")
+        await communicate.save(tmp.name)
+
+    asyncio.run(_generate())
+    return tmp.name
+
+
+def transcribe_voice_note(file_path):
+    """Transcribe a Telegram .ogg voice note using Groq Whisper."""
+    client = Groq(api_key=required_env("GROQ_API_KEY"))
+
+    with open(file_path, "rb") as audio_file:
+        transcription = client.audio.transcriptions.create(
+            file=(os.path.basename(file_path), audio_file.read()),
+            model="whisper-large-v3-turbo",
+            response_format="text",
+        )
+    return str(transcription).strip()
+
+
+def tg_api_url(method):
+    token = required_env("TELEGRAM_BOT_TOKEN")
+    return f"https://api.telegram.org/bot{token}/{method}"
+
+
+def send_telegram_text(chat_id, text):
+    requests.post(
+        tg_api_url("sendMessage"),
+        json={"chat_id": chat_id, "text": text},
+        timeout=15,
+    )
+
+
+def send_telegram_voice(chat_id, text, caption=None):
+    """Generate spoken audio from text and send it as a Telegram voice message."""
+    audio_path = text_to_speech_file(text)
+    try:
+        with open(audio_path, "rb") as audio:
+            data = {"chat_id": chat_id}
+            if caption:
+                data["caption"] = caption[:1024]
+            requests.post(
+                tg_api_url("sendVoice"),
+                data=data,
+                files={"voice": ("coach.mp3", audio, "audio/mpeg")},
+                timeout=30,
+            )
+    finally:
+        if os.path.exists(audio_path):
+            os.remove(audio_path)
+
+
+def download_telegram_file(file_id):
+    """Download a voice file from Telegram's servers to a temp .ogg file."""
+    token = required_env("TELEGRAM_BOT_TOKEN")
+    res = requests.get(
+        tg_api_url("getFile"), params={"file_id": file_id}, timeout=15
+    ).json()
+    file_path = res["result"]["file_path"]
+
+    file_url = f"https://api.telegram.org/file/bot{token}/{file_path}"
+    audio_data = requests.get(file_url, timeout=30).content
+
+    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".ogg")
+    tmp.write(audio_data)
+    tmp.close()
+    return tmp.name
+
+
+def ask_interview_question(chat_id, role):
+    """Generate an interview question and send it as a voice message."""
+    try:
+        question = ask_claude(
+            "You are a friendly interview coach. Write exactly one short "
+            "interview question for the given job role. Return only the question.",
+            f"Job role: {role}",
+            max_tokens=100,
+        )
+    except Exception:
+        app.logger.exception("Claude could not create an interview question.")
+        question = f"Tell me why you are interested in working as a {role}."
+
+    spoken_intro = (
+        f"Hello! This is your AI interview practice coach for the {role} role. "
+        f"Here is your question: {question} "
+        "Hold the microphone button in Telegram to record your answer."
+    )
+
+    send_telegram_voice(
+        chat_id,
+        spoken_intro,
+        caption=f"🎯 Role: {role}\n\n❓ {question}\n\n🎙️ Hold the mic button to reply with a voice note.",
+    )
 
 
 @app.get("/")
@@ -272,8 +362,8 @@ def home():
                 <span class="eyebrow">AI interview practice</span>
                 <h1>Get ready for your next interview.</h1>
                 <p class="intro">
-                    Practice answering a real interview question by phone.
-                    You’ll get quick, useful feedback after you respond.
+                    Practice answering a real interview question via Telegram voice notes.
+                    You’ll get quick, spoken feedback after you respond.
                 </p>
 
                 <div class="steps">
@@ -283,7 +373,7 @@ def home():
                     </div>
                     <div class="step">
                         <span class="step-number">2</span>
-                        <span>Answer one question out loud.</span>
+                        <span>Reply with a Telegram voice note out loud.</span>
                     </div>
                     <div class="step">
                         <span class="step-number">3</span>
@@ -293,9 +383,9 @@ def home():
             </section>
 
             <section class="card">
-                <h2>Start a practice call</h2>
+                <h2>Start a practice session</h2>
                 <p class="card-copy">
-                    The call will go to the test phone configured for this app.
+                    Opens your AI Interview Coach directly in Telegram.
                 </p>
 
                 <form method="post" action="/start">
@@ -314,17 +404,16 @@ def home():
                         id="role"
                         name="role"
                         type="text"
-                        maxlength="80"
+                        maxlength="60"
                         placeholder="For example, Product Manager"
                         required
                     >
 
-                    <button type="submit">Call me</button>
+                    <button type="submit">Open in Telegram</button>
                 </form>
 
                 <p class="privacy-note">
-                    Use your own verified test number. This prototype is for
-                    practice calls.
+                    Free voice-note coaching powered by Telegram &amp; Claude.
                 </p>
             </section>
         </main>
@@ -334,7 +423,7 @@ def home():
 
 
 @app.post("/start")
-def start_call():
+def start_session():
     expected_password = os.environ.get("APP_PASSWORD", "")
     entered_password = request.form.get("password", "")
 
@@ -343,99 +432,97 @@ def start_call():
     ):
         abort(403)
 
-    role = request.form.get("role", "").strip()[:80]
+    role = request.form.get("role", "").strip()[:60]
     if not role:
         return "Please enter a job role.", 400
 
-    callback_url = public_url("/voice") + "?" + urlencode({"role": role})
+    # Telegram deep-link start parameter only allows [A-Za-z0-9_-] up to 64 chars
+    safe_role_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", role).strip("_")[:60]
+    bot_username = required_env("TELEGRAM_BOT_USERNAME").lstrip("@")
 
-    twilio = Client(
-        required_env("TWILIO_ACCOUNT_SID"),
-        required_env("TWILIO_AUTH_TOKEN"),
-    )
+    return redirect(f"https://t.me/{bot_username}?start={quote(safe_role_slug)}")
 
-    try:
-        call = twilio.calls.create(
-            to=required_env("TEST_PHONE_NUMBER"),
-            from_=required_env("TWILIO_FROM_NUMBER"),
-            url=callback_url,
-            method="POST",
+
+@app.post("/telegram/webhook")
+@telegram_webhook_only
+def telegram_webhook():
+    update = request.get_json(silent=True) or {}
+    message = update.get("message")
+
+    if not message:
+        return "ok", 200
+
+    chat_id = message["chat"]["id"]
+    text = (message.get("text") or "").strip()
+    voice = message.get("voice")
+
+    # 1. Handle /start <role_slug> (from web button) or /practice <Role Name>
+    if text.startswith("/start") or text.startswith("/practice"):
+        parts = text.split(maxsplit=1)
+        if len(parts) > 1 and parts[1].strip():
+            role = parts[1].replace("_", " ").strip()[:80]
+            USER_ROLES[chat_id] = role
+            ask_interview_question(chat_id, role)
+        else:
+            send_telegram_text(
+                chat_id,
+                "Welcome to PracticeLab! Send /practice followed by your target role.\n"
+                "Example: /practice Product Manager",
+            )
+        return "ok", 200
+
+    # 2. Handle spoken voice note answer
+    if voice:
+        role = USER_ROLES.get(chat_id, "Product Manager")
+        ogg_path = None
+        try:
+            ogg_path = download_telegram_file(voice["file_id"])
+            transcript = transcribe_voice_note(ogg_path)
+        except Exception:
+            app.logger.exception("Failed to download or transcribe voice note.")
+            send_telegram_text(
+                chat_id,
+                "I couldn't process that voice note. Please try recording it again.",
+            )
+            return "ok", 200
+        finally:
+            if ogg_path and os.path.exists(ogg_path):
+                os.remove(ogg_path)
+
+        if not transcript:
+            send_telegram_text(
+                chat_id, "I didn't catch any words in that recording. Please try again!"
+            )
+            return "ok", 200
+
+        try:
+            feedback = ask_claude(
+                "You are a kind interview coach. Give spoken feedback in at most "
+                "three short sentences: one thing the candidate did well, and one "
+                "specific way to improve. Do not use bullet points.",
+                f"Job role: {role}\nCandidate's answer: {transcript}",
+                max_tokens=150,
+            )
+        except Exception:
+            app.logger.exception("Claude could not create feedback.")
+            feedback = "I could not create feedback just now. Please try again later."
+
+        full_spoken_reply = f"Here is your feedback. {feedback}"
+        caption = (
+            f"🗣️ You said: \"{transcript}\"\n\n"
+            f"💡 Feedback: {feedback}\n\n"
+            f"Send /practice {role} for another question!"
         )
-    except Exception:
-        app.logger.exception("Twilio could not start the call.")
-        return "Could not start the call. Check the Render logs and Twilio settings.", 502
+        send_telegram_voice(chat_id, full_spoken_reply, caption=caption)
+        return "ok", 200
 
-    return f"Call started. Call ID: {call.sid}"
-
-
-@app.post("/voice")
-@twilio_webhook_only
-def voice():
-    role = request.args.get("role", "the job")
-    response = VoiceResponse()
-
-    try:
-        question = ask_claude(
-            "You are a friendly interview coach. Write exactly one short "
-            "interview question for the given job role. Return only the question.",
-            f"Job role: {role}",
-            max_tokens=100,
-        )
-    except Exception:
-        app.logger.exception("Claude could not create an interview question.")
-        question = f"Tell me why you are interested in working as a {role}."
-
-    response.say(
-        "Hello. This is your AI interview practice coach. "
-        "This is a practice call you requested."
+    # 3. Fallback for plain text messages
+    send_telegram_text(
+        chat_id,
+        "Send /practice <Role> (e.g., /practice AI Product Manager) to get a question, "
+        "then reply with a voice note!",
     )
-
-    answer_url = public_url("/answer") + "?" + urlencode({"role": role})
-    gather = response.gather(
-        input="speech",
-        action=answer_url,
-        method="POST",
-        speech_timeout="auto",
-    )
-    gather.say(question)
-
-    response.say("I did not hear an answer. Goodbye.")
-    response.hangup()
-
-    return Response(str(response), mimetype="text/xml")
-
-
-@app.post("/answer")
-@twilio_webhook_only
-def answer():
-    transcript = request.form.get("SpeechResult", "").strip()[:2000]
-    response = VoiceResponse()
-
-    if not transcript:
-        response.say("I could not hear your answer. Please try again later. Goodbye.")
-        response.hangup()
-        return Response(str(response), mimetype="text/xml")
-
-    role = request.args.get("role", "the job")
-
-    try:
-        feedback = ask_claude(
-            "You are a kind interview coach. Give spoken feedback in at most "
-            "three short sentences: one thing the candidate did well, and one "
-            "specific way to improve. Do not use bullet points.",
-            f"Job role: {role}\nCandidate's answer: {transcript}",
-            max_tokens=150,
-        )
-    except Exception:
-        app.logger.exception("Claude could not create feedback.")
-        feedback = "I could not create feedback just now. Please try again later."
-
-    response.say("Here is your feedback.")
-    response.say(feedback)
-    response.say("Thanks for practicing. Goodbye.")
-    response.hangup()
-
-    return Response(str(response), mimetype="text/xml")
+    return "ok", 200
 
 
 @app.get("/health")
