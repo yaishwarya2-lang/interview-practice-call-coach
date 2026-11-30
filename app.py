@@ -15,7 +15,7 @@ app = Flask(__name__)
 
 def public_url(path):
     """Build a public URL that Twilio can reach."""
-    base = os.environ["https://interview-practice-call-coach.onrender.com"].rstrip("/")
+    base = os.environ["https://interview-practice-call-coach.onrender.com"].rstrip("/")    # PUBLIC URL CREATED ON RENDER
     return base + path
 
 
