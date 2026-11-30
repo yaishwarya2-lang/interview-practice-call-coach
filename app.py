@@ -9,7 +9,285 @@ from twilio.request_validator import RequestValidator
 from twilio.rest import Client
 from twilio.twiml.voice_response import VoiceResponse, Gather
 
+## UI CODE
+@app.get("/")
+def home():
+    return """
+    <!doctype html>
+    <html lang="en">
+    <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>Interview Practice Coach</title>
+        <style>
+            * {
+                box-sizing: border-box;
+            }
 
+            body {
+                margin: 0;
+                min-height: 100vh;
+                font-family: Inter, ui-sans-serif, system-ui, -apple-system,
+                    BlinkMacSystemFont, "Segoe UI", sans-serif;
+                color: #172033;
+                background:
+                    radial-gradient(ellipse at 12% 10%, #dbeafe 0, transparent 35%),
+                    radial-gradient(ellipse at 90% 85%, #ede9fe 0, transparent 32%),
+                    #f8fafc;
+            }
+
+            .topbar {
+                max-width: 1080px;
+                margin: 0 auto;
+                padding: 28px 24px;
+                display: flex;
+                align-items: center;
+                gap: 12px;
+                font-weight: 700;
+                letter-spacing: -0.02em;
+            }
+
+            .brand-mark {
+                width: 38px;
+                height: 38px;
+                display: grid;
+                place-items: center;
+                border-radius: 12px;
+                color: white;
+                background: linear-gradient(135deg, #4f46e5, #7c3aed);
+                box-shadow: 0 6px 16px #4f46e533;
+            }
+
+            main {
+                width: min(1080px, 100%);
+                margin: 0 auto;
+                padding: 42px 24px 80px;
+                display: grid;
+                grid-template-columns: 1.05fr 0.95fr;
+                gap: 64px;
+                align-items: center;
+            }
+
+            .eyebrow {
+                display: inline-block;
+                margin-bottom: 18px;
+                padding: 7px 11px;
+                border: 1px solid #c7d2fe;
+                border-radius: 999px;
+                color: #4338ca;
+                background: #eef2ff;
+                font-size: 12px;
+                font-weight: 700;
+                letter-spacing: 0.06em;
+                text-transform: uppercase;
+            }
+
+            h1 {
+                max-width: 540px;
+                margin: 0;
+                font-size: clamp(38px, 6vw, 62px);
+                line-height: 1.04;
+                letter-spacing: -0.055em;
+            }
+
+            .intro {
+                max-width: 500px;
+                margin: 22px 0 28px;
+                color: #596579;
+                font-size: 17px;
+                line-height: 1.7;
+            }
+
+            .steps {
+                display: grid;
+                gap: 14px;
+                color: #475569;
+                font-size: 14px;
+            }
+
+            .step {
+                display: flex;
+                gap: 11px;
+                align-items: center;
+            }
+
+            .step-number {
+                width: 25px;
+                height: 25px;
+                flex: 0 0 25px;
+                display: grid;
+                place-items: center;
+                border-radius: 50%;
+                color: #4338ca;
+                background: #e0e7ff;
+                font-size: 12px;
+                font-weight: 700;
+            }
+
+            .card {
+                padding: 32px;
+                border: 1px solid #e5eaf2;
+                border-radius: 22px;
+                background: #ffffff;
+                box-shadow: 0 24px 70px #1e293b12;
+            }
+
+            .card h2 {
+                margin: 0;
+                font-size: 22px;
+                letter-spacing: -0.03em;
+            }
+
+            .card-copy {
+                margin: 8px 0 24px;
+                color: #687386;
+                font-size: 14px;
+                line-height: 1.6;
+            }
+
+            label {
+                display: block;
+                margin: 18px 0 8px;
+                color: #344054;
+                font-size: 13px;
+                font-weight: 650;
+            }
+
+            input {
+                width: 100%;
+                min-height: 48px;
+                padding: 0 14px;
+                border: 1px solid #d7deea;
+                border-radius: 10px;
+                outline: none;
+                background: #fff;
+                color: #172033;
+                font: inherit;
+                transition: border-color 150ms, box-shadow 150ms;
+            }
+
+            input::placeholder {
+                color: #9aa4b2;
+            }
+
+            input:focus {
+                border-color: #6366f1;
+                box-shadow: 0 0 0 4px #6366f11c;
+            }
+
+            button {
+                width: 100%;
+                min-height: 50px;
+                margin-top: 24px;
+                border: 0;
+                border-radius: 11px;
+                color: white;
+                background: linear-gradient(135deg, #4f46e5, #6d28d9);
+                font: inherit;
+                font-weight: 700;
+                cursor: pointer;
+                box-shadow: 0 8px 18px #4f46e533;
+                transition: transform 150ms, box-shadow 150ms;
+            }
+
+            button:hover {
+                transform: translateY(-1px);
+                box-shadow: 0 11px 22px #4f46e540;
+            }
+
+            .privacy-note {
+                margin: 16px 0 0;
+                color: #7b8494;
+                font-size: 12px;
+                line-height: 1.6;
+                text-align: center;
+            }
+
+            @media (max-width: 760px) {
+                main {
+                    grid-template-columns: 1fr;
+                    gap: 34px;
+                    padding-top: 22px;
+                }
+
+                .card {
+                    padding: 25px;
+                }
+            }
+        </style>
+    </head>
+    <body>
+        <header class="topbar">
+            <span class="brand-mark" aria-hidden="true">✦</span>
+            <span>PracticeLab</span>
+        </header>
+
+        <main>
+            <section>
+                <span class="eyebrow">AI interview practice</span>
+                <h1>Get ready for your next interview.</h1>
+                <p class="intro">
+                    Practice answering a real interview question by phone.
+                    You’ll get quick, useful feedback after you respond.
+                </p>
+
+                <div class="steps">
+                    <div class="step">
+                        <span class="step-number">1</span>
+                        <span>Choose the role you’re preparing for.</span>
+                    </div>
+                    <div class="step">
+                        <span class="step-number">2</span>
+                        <span>Answer one question out loud.</span>
+                    </div>
+                    <div class="step">
+                        <span class="step-number">3</span>
+                        <span>Hear one strength and one tip to improve.</span>
+                    </div>
+                </div>
+            </section>
+
+            <section class="card">
+                <h2>Start a practice call</h2>
+                <p class="card-copy">
+                    The call will go to the test phone configured for this app.
+                </p>
+
+                <form method="post" action="/start">
+                    <label for="password">App password</label>
+                    <input
+                        id="password"
+                        name="password"
+                        type="password"
+                        autocomplete="current-password"
+                        placeholder="Enter your app password"
+                        required
+                    >
+
+                    <label for="role">What role are you interviewing for?</label>
+                    <input
+                        id="role"
+                        name="role"
+                        type="text"
+                        maxlength="80"
+                        placeholder="For example, Product Manager"
+                        required
+                    >
+
+                    <button type="submit">Call me</button>
+                </form>
+
+                <p class="privacy-note">
+                    Use your own verified test number. This prototype is for practice calls.
+                </p>
+            </section>
+        </main>
+    </body>
+    </html>
+    """
+
+
+## MAIN LOGIC
 app = Flask(__name__)
 
 
